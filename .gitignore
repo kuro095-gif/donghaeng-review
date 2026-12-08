@@ -1,0 +1,9 @@
+# 실제 원고·PDF·개인정보는 올리지 않습니다
+samples/
+*.pdf
+*.hwp
+*.hwpx
+*.xlsx
+node_modules/
+.DS_Store
+Thumbs.db
