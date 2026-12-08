@@ -90,7 +90,10 @@ const ROUTES_ = {
   'admin.reissue': { fn: apiAdminReissue_, post: true, admin: true },
   'admin.edAdd': { fn: apiAdminEdAdd_, post: true, admin: true },
   'admin.edUpdate': { fn: apiAdminEdUpdate_, post: true, admin: true },
-  'admin.sync': { fn: apiAdminSync_, post: true, admin: true }
+  'admin.sync': { fn: apiAdminSync_, post: true, admin: true },
+  'admin.pdfFile': { fn: apiAdminPdfFile_, admin: true },
+  'admin.matchFile': { fn: apiAdminMatchFile_, post: true, admin: true },
+  'admin.linkFile': { fn: apiAdminLinkFile_, post: true, admin: true }
 };
 
 function handle_(p, isPost) {
@@ -143,6 +146,18 @@ function apiInit_(p, me) {
       time: time_(i['시각']), kind: str_(i['종류']), id: str_(i['원고번호']), file: str_(i['파일명']), text: str_(i['내용'])
     }));
     out.lastSync = lastSync_(ed.id);
+    const fm = fmGet_(ed.id);
+    const fileName = {};
+    read_(TAB.FILE).filter(f => String(f['판ID']) === ed.id).forEach(f => { fileName[str_(f['파일ID'])] = str_(f['파일명']); });
+    out.unlinked = fm.unlinked.map(u => {
+      const t = fm.tried[u.i];
+      const tried = !!(t && t.u === u.u);
+      return { file: u.i, name: u.n, mb: u.mb, tried: tried, cands: tried ? t.c : [] };
+    });
+    out.linked = Object.keys(fm.links).map(fid => {
+      const l = fm.links[fid];
+      return { file: fid, code: l.c, name: fileName[fid] || l.f, from: l.f, by: l.b, why: l.w };
+    });
     const opened = {};
     read_(TAB.LINK).forEach(l => {
       if (l['종류'] !== ROLE.AUTHOR || l['상태'] === '중지') return;
@@ -198,10 +213,14 @@ function apiPdf_(p, me) {
   const edId = String(p.ed || '');
   const f = read_(TAB.FILE).filter(x => String(x['판ID']) === edId && idOf_(x['원고번호']) === id)[0];
   if (!f) fail_('이 원고의 PDF가 아직 등록되지 않았습니다.');
-  const fid = str_(f['파일ID']);
+  return pdfChunk_(str_(f['파일ID']), p.part);
+}
+
+/** 드라이브 파일을 CHUNK_BYTES씩 잘라 part번째 조각을 base64로 돌려줍니다. */
+function pdfChunk_(fid, partRaw) {
   const size = DriveApp.getFileById(fid).getSize();
   const parts = Math.max(1, Math.ceil(size / CHUNK_BYTES));
-  const part = Math.max(0, parseInt(p.part, 10) || 0);
+  const part = Math.max(0, parseInt(partRaw, 10) || 0);
   if (part >= parts) fail_('잘못된 요청입니다.');
   const start = part * CHUNK_BYTES;
   const end = Math.min(size, start + CHUNK_BYTES) - 1;
@@ -217,7 +236,7 @@ function apiPdf_(p, me) {
     console.warn('Drive API 범위 읽기 실패, 전체 읽기로 바꿉니다: ' + err);
   }
   if (!bytes) bytes = DriveApp.getFileById(fid).getBlob().getBytes().slice(start, end + 1);
-  return { part: part, parts: parts, size: size, data: Utilities.base64Encode(bytes) };
+  return { part: part, parts: parts, size: size, chunk: CHUNK_BYTES, data: Utilities.base64Encode(bytes) };
 }
 
 function apiMemoAdd_(p, me) {
@@ -482,7 +501,7 @@ function apiAdminEdAdd_(p, me) {
   });
   const ed = editions_().filter(e => e.id === newId)[0];
   const r = sync_(ed);
-  return { id: newId, carried: carried, files: r.files, issues: r.issues.length };
+  return { id: newId, carried: carried, files: r.files, issues: r.issues.filter(i => INFO_KINDS.indexOf(i[0]) < 0).length };
 }
 
 function apiAdminEdUpdate_(p, me) {
@@ -518,12 +537,90 @@ function apiAdminSync_(p, me) {
   const ed = editions_().filter(e => e.id === String(p.ed || ''))[0];
   if (!ed) fail_('판을 찾지 못했습니다.');
   const r = sync_(ed);
-  return { files: r.files, issues: r.issues.length, lastSync: lastSync_(ed.id) };
+  return syncResult_(ed, r);
+}
+
+/** 번호를 못 찾은 PDF를 관리자 화면이 읽을 수 있게 조각으로 보냅니다. */
+function apiAdminPdfFile_(p, me) {
+  const ed = editions_().filter(e => e.id === String(p.ed || ''))[0];
+  if (!ed) fail_('판을 찾지 못했습니다.');
+  const fid = String(p.file || '');
+  if (!fmGet_(ed.id).unlinked.some(u => u.i === fid)) fail_('이미 연결됐거나 폴더에 없는 파일입니다. 화면을 새로 고쳐 주세요.');
+  return pdfChunk_(fid, p.part);
+}
+
+/** 관리자 화면이 읽어 온 PDF 첫 쪽 글로 원고를 찾고, 확실하면 연결합니다. */
+function apiAdminMatchFile_(p, me) {
+  const ed = editions_().filter(e => e.id === String(p.ed || ''))[0];
+  if (!ed) fail_('판을 찾지 못했습니다.');
+  const fid = String(p.file || '');
+  const text = String(p.text || '').slice(0, 8000);
+  const toc = toc_();
+  const g = guessCode_(text, matchIndex_(toc), false);
+  let out = null;
+  withLock_(() => {
+    const fm = fmGet_(ed.id);
+    const u = fm.unlinked.filter(x => x.i === fid)[0];
+    if (!u) { out = { code: '', gone: true }; return; }
+    if (g.code) {
+      const f = DriveApp.getFileById(fid);
+      const nn = renameWithCode_(f, f.getName(), g.code);
+      fm.links[fid] = { c: g.code, f: clip_(u.n, 80), w: g.why, b: '내용', a: Date.now() };
+      fm.unlinked = fm.unlinked.filter(x => x.i !== fid);
+      delete fm.tried[fid];
+      out = { code: g.code, why: g.why, name: nn || u.n };
+    } else {
+      fm.tried[fid] = { u: u.u, c: g.cands };
+      out = { code: '', cands: g.cands, empty: !text.replace(/\s/g, '') };
+    }
+    fmSet_(ed.id, fm);
+  });
+  return out;
+}
+
+/** 관리자가 고른 원고로 연결합니다. code가 비어 있으면 '원고 아님'으로 점검에서 뺍니다. */
+function apiAdminLinkFile_(p, me) {
+  const ed = editions_().filter(e => e.id === String(p.ed || ''))[0];
+  if (!ed) fail_('판을 찾지 못했습니다.');
+  const fid = String(p.file || '');
+  const code = normId_(p.code);
+  if (code && !toc_().some(r => r.id === code)) fail_('원고 탭에 없는 번호입니다.');
+  withLock_(() => {
+    const fm = fmGet_(ed.id);
+    const u = fm.unlinked.filter(x => x.i === fid)[0];
+    const l = fm.links[fid];
+    if (!u && !l) fail_('이 판 폴더에서 찾지 못한 파일입니다. 화면을 새로 고쳐 주세요.');
+    const f = DriveApp.getFileById(fid);
+    if (code) renameWithCode_(f, f.getName(), code);
+    fm.links[fid] = { c: code, f: l ? l.f : clip_(u.n, 80), w: code ? '관리자가 직접 고름' : '관리자가 원고 아님으로 정함', b: '직접', a: Date.now() };
+    fm.unlinked = fm.unlinked.filter(x => x.i !== fid);
+    delete fm.tried[fid];
+    fmSet_(ed.id, fm);
+  });
+  const r = sync_(ed);
+  return syncResult_(ed, r);
 }
 
 // ───────────────────────── 폴더 점검(동기화) ─────────────────────────
 
-/** 판의 PDF 폴더를 읽어 '파일' 탭을 새로 맞추고, 문제는 '점검' 탭에 적습니다. */
+/** 점검 탭에 적지만 '문제'로 세지 않는 종류 */
+const INFO_KINDS = ['자동 연결', '직접 연결', '연결 필요'];
+
+function syncResult_(ed, r) {
+  return {
+    files: r.files,
+    issues: r.issues.filter(i => INFO_KINDS.indexOf(i[0]) < 0).length,
+    unlinked: r.issues.filter(i => i[0] === '연결 필요').length,
+    autoLinked: r.issues.filter(i => i[0] === '자동 연결').length,
+    lastSync: lastSync_(ed.id)
+  };
+}
+
+/**
+ * 판의 PDF 폴더를 읽어 '파일' 탭을 새로 맞추고, 문제는 '점검' 탭에 적습니다.
+ * 파일명이 원고 번호로 시작하지 않으면 파일명(집필자·소속·제목)으로 원고를 찾아
+ * 이름 앞에 번호를 붙여 연결합니다. 못 찾으면 '연결 필요'로 남깁니다.
+ */
 function sync_(ed) {
   const issues = [];
   const now = new Date();
@@ -532,6 +629,10 @@ function sync_(ed) {
   const known = {};
   toc.forEach(r => { known[r.id] = true; });
   const limit = Number(conf_('용량 경고(MB)')) || 30;
+  const fm0 = fmGet_(ed.id);
+  const links = {};
+  const unlinked = [];
+  let idx = null;
 
   let folder = null;
   if (!ed.folder) {
@@ -545,7 +646,7 @@ function sync_(ed) {
     const it = folder.getFiles();
     while (it.hasNext()) {
       const f = it.next();
-      const name = f.getName();
+      let name = f.getName();
       const mime = f.getMimeType();
       if (mime === 'application/vnd.google-apps.shortcut') continue;
       if (mime !== 'application/pdf') {
@@ -553,12 +654,39 @@ function sync_(ed) {
         issues.push(['형식', '', name, 'PDF가 아닌 파일입니다(' + ext + '). 한글에서 PDF로 저장해 올려 주세요.']);
         continue;
       }
-      const code = parseCode_(name);
-      if (!code) { issues.push(['파일명', '', name, '파일명이 원고 번호로 시작하지 않습니다. 예) 17_홍길동.pdf, 청05_광양.pdf, 기획1_인터뷰.pdf']); continue; }
-      if (!known[code]) { issues.push(['목차에 없음', code, name, '원고 탭에 없는 번호입니다.']); continue; }
+      const fid = f.getId();
       const mb = Math.round(f.getSize() / 1048576 * 10) / 10;
+      const updated = f.getLastUpdated();
+      let code = parseCode_(name);
+      let link = fm0.links[fid] || null;
+      // 사람이 드라이브에서 번호를 직접 고쳤으면 그 번호를 따릅니다.
+      if (link && link.c && code && code !== link.c) link = null;
+      if (link && !link.c) { links[fid] = link; continue; } // 관리자가 '원고 아님'으로 정한 파일
+      if (!code && link) code = link.c;                     // 이름을 못 바꿨어도 연결은 유지
+      if (!code) {
+        idx = idx || matchIndex_(toc);
+        const g = guessCode_(name, idx, true);
+        if (g.code) {
+          const nn = renameWithCode_(f, name, g.code);
+          link = { c: g.code, f: clip_(name, 80), w: g.why, b: '파일명', a: now.getTime() };
+          if (nn) name = nn;
+          code = g.code;
+        } else {
+          unlinked.push({ i: fid, n: clip_(name, 80), mb: mb, u: updated.getTime() });
+          issues.push(['연결 필요', '', name, '파일명으로 원고를 찾지 못했습니다. 관리자 화면 현황판을 열면 PDF 첫 쪽을 읽어 다시 찾고, 그래도 못 찾으면 원고를 직접 고를 수 있습니다.']);
+          continue;
+        }
+      }
+      if (link) {
+        links[fid] = link;
+        const how = link.b === '직접' ? '관리자가 직접 골라 연결했습니다.'
+          : (link.b === '내용' ? 'PDF 첫 쪽' : '파일명') + '에서 ' + link.w + '을(를) 찾아 연결했습니다.';
+        const named = parseCode_(name) === code ? '' : ' 파일 이름 앞에 번호를 붙이지는 못했습니다(파일 권한).';
+        issues.push([link.b === '직접' ? '직접 연결' : '자동 연결', code, name, '원래 이름 「' + link.f + '」 — ' + how + named]);
+      }
+      if (!known[code]) { issues.push(['목차에 없음', code, name, '원고 탭에 없는 번호입니다.']); continue; }
       if (mb > limit) issues.push(['용량', code, name, mb + 'MB — ' + limit + 'MB를 넘어 열리는 데 오래 걸릴 수 있습니다. 화면용(저용량)으로 다시 저장해 주세요.']);
-      const rec = { id: f.getId(), name: name, mb: mb, updated: f.getLastUpdated() };
+      const rec = { id: fid, name: name, mb: mb, updated: updated };
       if (found[code]) {
         issues.push(['중복', code, name, '같은 번호의 PDF가 여러 개입니다. 가장 최근에 바뀐 파일을 씁니다.']);
         if (rec.updated > found[code].updated) found[code] = rec;
@@ -581,6 +709,13 @@ function sync_(ed) {
     replaceRows_(TAB.ISSUE, i => String(i['판ID']) !== ed.id, issues.map(x => ({
       '시각': now, '판ID': ed.id, '종류': x[0], '원고번호': x[1], '파일명': x[2], '내용': x[3]
     })));
+    // 이 점검 도중 관리자 화면이 새로 연결한 파일은 살립니다.
+    const fresh = fmGet_(ed.id);
+    Object.keys(fresh.links).forEach(fid => { if (!(fid in fm0.links) && !(fid in links)) links[fid] = fresh.links[fid]; });
+    const ul = unlinked.filter(u => !links[u.i]);
+    const tried = {};
+    ul.forEach(u => { if (fresh.tried[u.i]) tried[u.i] = fresh.tried[u.i]; });
+    fmSet_(ed.id, { links: links, unlinked: ul, tried: tried });
   });
   PropertiesService.getScriptProperties().setProperty('SYNC_' + ed.id, String(now.getTime()));
   return { files: Object.keys(found).length, issues: issues };
@@ -597,15 +732,168 @@ function lastSync_(edId) {
   return v ? Utilities.formatDate(new Date(v), TZ, 'yyyy-MM-dd HH:mm') : '';
 }
 
-/** 파일명 → 원고 번호. 17_홍길동.pdf → '17', 청5-광양 → '청05', 기획 1 → '기획1', 권두2 → '권두2' */
+/**
+ * 파일명 → 원고 번호. 17_홍길동.pdf → '17', 청5-광양 → '청05', 기획 1 → '기획1', 권두2 → '권두2'
+ * 번호 뒤에는 구분 기호(_ - . 공백)나 '번'이 와야 합니다. '1차_수정본'을 1번으로 읽지 않게 합니다.
+ */
 function parseCode_(name) {
   let s = String(name || '').replace(/\.[A-Za-z0-9]+$/, '').trim();
-  s = s.replace(/^\[[^\]]*\]\s*/, '').replace(/^0+[-_\s]+(?=기획|권두|권말|청)/, '');
+  s = s.replace(/^[\[(][^\])]*[\])]\s*/, '').replace(/^0+[-_\s]+(?=기획|권두|권말|청)/, '');
+  const END = '(?=$|번|[\\s_\\-.,·()\\[\\]~])';
   let m;
-  if ((m = s.match(/^청\s*[-_]?\s*0*(\d{1,2})(?![0-9])/))) return '청' + ('0' + m[1]).slice(-2);
-  if ((m = s.match(/^(기획|권두|권말)\s*[-_]?\s*0*(\d{1,2})(?![0-9])/))) return m[1] + Number(m[2]);
-  if ((m = s.match(/^0*(\d{1,2})(?![0-9])/))) return String(Number(m[1]));
+  if ((m = s.match(new RegExp('^청\\s*[-_]?\\s*0*(\\d{1,2})' + END)))) return '청' + ('0' + m[1]).slice(-2);
+  if ((m = s.match(new RegExp('^(기획|권두|권말)\\s*[-_]?\\s*0*(\\d{1,2})' + END)))) return m[1] + Number(m[2]);
+  if ((m = s.match(new RegExp('^0*(\\d{1,2})' + END)))) return String(Number(m[1]));
   return '';
+}
+
+/** 파일 이름 앞의 원고 번호를 바꿔 붙입니다. 바꾼 이름을 돌려주고, 권한이 없어 못 바꾸면 ''. */
+function renameWithCode_(f, name, code) {
+  const ext = (String(name).match(/\.[A-Za-z0-9]+$/) || [''])[0];
+  let base = String(name).slice(0, String(name).length - ext.length).trim();
+  if (parseCode_(base)) {
+    base = base.replace(/^([\[(][^\])]*[\])]\s*)?(0+[-_\s]+)?(청|기획|권두|권말)?\s*[-_]?\s*0*\d{1,2}\s*번?[\s_\-.,·~]*/, (m0, br) => br || '');
+  }
+  const nn = code + '_' + (base || '원고') + (ext || '.pdf');
+  if (nn === name) return nn;
+  try { f.setName(nn); return nn; } catch (err) {
+    console.warn('파일 이름 바꾸기 실패: ' + name + ' → ' + nn + ' / ' + err);
+    return '';
+  }
+}
+
+// ───────────────────────── 원고 자동 찾기 ─────────────────────────
+
+/** 집필자·소속 칸에 있어도 단서로 쓰지 않는 낱말(직함, 여러 원고에 흔한 말) */
+const MATCH_STOP = ['장학관', '장학사', '교사', '박사', '학부모', '주무관', '학생', '교육감', '학생기자단', '편집위원회',
+  '교육연구정보원', '교육연구정보원장', '교육청', '교육지원청', '광주', '전남', '전남광주', '과학커뮤니케이터',
+  '교장', '교감', '연구사', '연구관', '수석교사', '지도교사', '기자', '원장', '외'];
+
+function norm_(s) {
+  return String(s || '').toLowerCase().replace(/[^0-9a-z가-힣]/g, '');
+}
+
+/** 목차로 단서 목록을 만듭니다. 두 원고 이상에 나오는 단서는 뺍니다. */
+function matchIndex_(toc) {
+  const stop = {};
+  MATCH_STOP.forEach(w => { stop[w] = true; });
+  const keys = [];
+  const add = (k, id, w, kind) => {
+    k = norm_(k);
+    if (k.length >= 2 && !stop[k] && !/^\d+$/.test(k)) keys.push({ k: k, id: id, w: w, kind: kind });
+  };
+  const split = v => String(v || '').split(/[\s·,()\[\]\/&]+/);
+  toc.forEach(r => {
+    split(r.author).forEach(t => {
+      const n = norm_(t);
+      const m = n.match(/^(.{2,})교육지원청$/);
+      if (m) { add(n, r.id, 4, '지원청'); add(m[1], r.id, 2, '지역'); }
+      else add(n, r.id, 3, '집필자');
+    });
+    split(r.org).forEach(t => add(t, r.id, 2, '소속'));
+  });
+  const owners = {};
+  keys.forEach(x => { (owners[x.k] = owners[x.k] || {})[x.id] = true; });
+  const seen = {};
+  // 쪽마다 되풀이되는 머리말(잡지 이름, 대단원·코너 이름)은 PDF 글에서 지우고 셉니다.
+  const boiler = ['전남광주교육동행', '창간호'];
+  toc.forEach(r => [r.part, r.corner, r.sub].forEach(v => { const n = norm_(v); if (n.length >= 4 && boiler.indexOf(n) < 0) boiler.push(n); }));
+  return {
+    keys: keys.filter(x => {
+      const dup = seen[x.k + '|' + x.id];
+      seen[x.k + '|' + x.id] = true;
+      return !dup && Object.keys(owners[x.k]).length === 1;
+    }),
+    all: Object.keys(owners),
+    boiler: boiler.sort((a, b) => b.length - a.length),
+    titles: toc.map(r => ({ id: r.id, t: norm_(r.title) })).filter(x => x.t.length >= 2),
+    ids: toc.reduce((o, r) => { o[r.id] = true; return o; }, {})
+  };
+}
+
+/**
+ * 글(파일명, 또는 PDF 첫 쪽들)에서 원고를 찾습니다. 확실할 때만 code를 채웁니다.
+ * 단서 점수: 집필자 이름 3, 교육지원청 이름 4, 소속·지역 2, 다른 제목에 없는 제목 조각 3~6.
+ * 파일명은 3점 이상이면서 2등보다 2점 앞서야, PDF 내용은 6점 이상이면서 3점 앞서야 연결합니다.
+ */
+function guessCode_(raw, idx, isName) {
+  let text = norm_(raw);
+  const none = { code: '', why: '', cands: [] };
+  if (!isName) idx.boiler.forEach(b => { text = text.split(b).join('|'); });
+  if (text.replace(/\|/g, '').length < 2) return none;
+  const hits = [];
+  idx.keys.forEach(x => { if (text.indexOf(x.k) >= 0) hits.push(x); });
+  idx.titles.forEach(x => {
+    const s = uniqueTitlePart_(x, text, idx.titles);
+    const L = s.length;
+    let w = L >= 12 ? 6 : L >= 8 ? 4 : L >= 5 ? 3 : (L >= 4 && L === x.t.length) ? 3 : 0;
+    // 짧은 제목(편집 후기 등)이 PDF 첫머리에 통째로 있으면 그것만으로 충분합니다.
+    if (!isName && L >= 4 && L === x.t.length && text.indexOf(s) < 400) w = Math.max(w, 6);
+    if (w) hits.push({ k: s, id: x.id, w: w, kind: '제목' });
+  });
+  // 다른 원고의 더 긴 단서 안에 들어 있는 짧은 단서는 셈하지 않습니다(예: 학교 이름 안에 든 지역 이름).
+  const longer = hits.map(h => ({ k: h.k, id: h.id })).concat(idx.all.filter(k => text.indexOf(k) >= 0).map(k => ({ k: k, id: '' })));
+  const kept = hits.filter(h => !longer.some(o => o.id !== h.id && o.k.length > h.k.length && o.k.indexOf(h.k) >= 0));
+  if (isName) { // 파일명 맨 앞 숫자가 원고 번호와 같으면 조금 더 믿습니다(예: 17홍길동.pdf).
+    const m = text.match(/^0*(\d{1,2})(?!\d)/);
+    if (m && idx.ids[String(Number(m[1]))]) kept.push({ k: m[1], id: String(Number(m[1])), w: 2, kind: '번호' });
+  }
+  const score = {}, why = {};
+  kept.forEach(h => { score[h.id] = (score[h.id] || 0) + h.w; (why[h.id] = why[h.id] || []).push(h); });
+  const ranked = Object.keys(score).sort((a, b) => score[b] - score[a]);
+  if (!ranked.length) return none;
+  const top = score[ranked[0]], second = ranked[1] ? score[ranked[1]] : 0;
+  const ok = isName ? (top >= 3 && top - second >= 2) : (top >= 6 && top - second >= 3);
+  const whyText = why[ranked[0]].sort((a, b) => b.w - a.w).slice(0, 2)
+    .map(h => '「' + (h.k.length > 14 ? h.k.slice(0, 14) + '…' : h.k) + '」(' + h.kind + ')').join('·');
+  return { code: ok ? ranked[0] : '', why: ok ? whyText : '', cands: ranked.slice(0, 5) };
+}
+
+/** 제목 x.t 가운데 글에 들어 있고 다른 제목에는 없는 가장 긴 조각 */
+function uniqueTitlePart_(x, text, titles) {
+  const t = x.t;
+  let best = '';
+  for (let i = 0; i + best.length < t.length; i++) {
+    let j = i + best.length + 1;
+    if (text.indexOf(t.slice(i, j)) < 0) continue;
+    while (j < t.length && text.indexOf(t.slice(i, j + 1)) >= 0) j++;
+    const s = t.slice(i, j);
+    if (!titles.some(o => o !== x && o.t.indexOf(s) >= 0)) best = s;
+  }
+  return best;
+}
+
+/** 판별 파일 연결 기록: { links: {파일ID: {c 번호, f 원래 이름, w 근거, b 방법, a 시각}}, unlinked: [{i, n, mb, u}], tried: {파일ID: {u, c}} } */
+function fmGet_(edId) {
+  const v = bigGet_('FM_' + edId) || {};
+  return { links: v.links || {}, unlinked: v.unlinked || [], tried: v.tried || {} };
+}
+
+function fmSet_(edId, v) {
+  bigSet_('FM_' + edId, v);
+}
+
+/** 스크립트 속성 한 칸(9KB)보다 큰 값을 여러 칸에 나눠 저장합니다. */
+function bigGet_(key) {
+  const all = PropertiesService.getScriptProperties().getProperties();
+  const n = Number(all[key + '#n']) || 0;
+  if (!n) return null;
+  let s = '';
+  for (let i = 0; i < n; i++) s += all[key + '#' + i] || '';
+  try { return JSON.parse(s); } catch (err) { return null; }
+}
+
+function bigSet_(key, obj) {
+  const sp = PropertiesService.getScriptProperties();
+  const s = JSON.stringify(obj).replace(/[\ud800-\udfff]/g, c => '\\u' + c.charCodeAt(0).toString(16));
+  const size = 2000; // 한글 한 자가 3바이트여도 6KB 안쪽
+  const n = Math.max(1, Math.ceil(s.length / size));
+  const out = {};
+  for (let i = 0; i < n; i++) out[key + '#' + i] = s.slice(i * size, (i + 1) * size);
+  out[key + '#n'] = String(n);
+  const oldN = Number(sp.getProperty(key + '#n')) || 0;
+  sp.setProperties(out);
+  for (let i = n; i < oldN; i++) sp.deleteProperty(key + '#' + i);
 }
 
 /** 매시간 자동 점검 (setup이 트리거를 만듭니다) */
@@ -1021,8 +1309,10 @@ function syncNow() {
   const cur = currentEd_(editions_());
   const ui = SpreadsheetApp.getUi();
   if (!cur) { ui.alert('진행 중인 판이 없습니다. 관리자 화면의 판 관리에서 먼저 판을 만들어 주세요.'); return; }
-  const r = sync_(cur);
-  ui.alert('「' + cur.name + '」 폴더 확인: PDF ' + r.files + '개 연결, 점검 ' + r.issues.length + '건 (점검 탭 참고)');
+  const r = syncResult_(cur, sync_(cur));
+  ui.alert('「' + cur.name + '」 폴더 확인: PDF ' + r.files + '개 연결, 점검 ' + r.issues + '건' +
+    (r.autoLinked ? ', 자동 연결 ' + r.autoLinked + '개' : '') +
+    (r.unlinked ? ', 번호를 못 찾은 PDF ' + r.unlinked + '개(관리자 화면 현황판을 열면 PDF 내용으로 다시 찾습니다)' : '') + ' — 점검 탭 참고');
 }
 
 function adminLinkText_() {

@@ -1,10 +1,18 @@
 // 서버(Code.gs) 자동 시험: node tools/test-api.js tools/sample-toc.json <E1 폴더> <E2 폴더>
 // E1 폴더: 17_*.pdf 두 개(중복), 청05_*.pdf, 기획1_*.pdf, 권두2_*.pdf, 50_*.pdf, 2026_*.pdf, 99_*.pdf, *.hwpx
 // E2 폴더: 17_*.pdf 하나
-process.argv.push('--toc', process.argv[2], '--folder', 'FOLDER_E1_xxxxxxxx=' + process.argv[3], '--folder', 'FOLDER_E2_xxxxxxxx=' + process.argv[4]);
+// 시험은 폴더를 복사해 씁니다(자동 연결이 파일 이름을 바꾸므로 원본 폴더는 건드리지 않음).
+const fs = require('fs'), path = require('path'), os = require('os');
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dh-test-'));
+const copyDir = (src, name) => { const d = path.join(TMP, name); fs.mkdirSync(d); fs.readdirSync(src).forEach(f => { const s = path.join(src, f), t = path.join(d, f); fs.copyFileSync(s, t); const st = fs.statSync(s); fs.utimesSync(t, st.atime, st.mtime); }); return d; };
+const E1 = copyDir(process.argv[3], 'E1'), E2 = copyDir(process.argv[4], 'E2');
+// E3: 번호 없는 PDF들
+const E3 = path.join(TMP, 'E3'); fs.mkdirSync(E3);
+const anyPdf = path.join(E1, fs.readdirSync(E1).find(f => f.endsWith('.pdf')));
+['홍길동_원고.pdf', '가상동부교육지원청.pdf', '최종본(2).pdf', '스캔0001.pdf', '목차.pdf', '1차_수정본.pdf'].forEach(f => fs.copyFileSync(anyPdf, path.join(E3, f)));
+process.argv.push('--toc', process.argv[2], '--folder', 'FOLDER_E1_xxxxxxxx=' + E1, '--folder', 'FOLDER_E2_xxxxxxxx=' + E2, '--folder', 'FOLDER_E3_xxxxxxxx=' + E3);
 process.env.SMALL_CHUNK = process.env.SMALL_CHUNK || '7000';
 const { ctx, ss, adminTok } = require('./dev-server.js');
-const fs = require('fs'), path = require('path');
 let fails = 0;
 const ok = (c, m) => { console.log((c ? '  ✓ ' : '  ✗ ') + m); if (!c) fails++; };
 const G = (p) => JSON.parse(ctx.doGet({ parameter: p }).s);
@@ -23,7 +31,8 @@ r = P({ action: 'admin.edAdd', k: A, name: '최종고', folder: 'https://drive.g
 ok(r.ok && r.data.id === 'E1', '판 E1 생성: ' + JSON.stringify(r.data || r.message));
 r = G({ action: 'init', k: A });
 const iss = r.data.issues.map(i => i.kind);
-ok(iss.includes('형식') && iss.includes('파일명') && iss.includes('목차에 없음') && iss.includes('중복') && iss.includes('미등록'), '점검: ' + iss.join(','));
+ok(iss.includes('형식') && iss.includes('연결 필요') && iss.includes('목차에 없음') && iss.includes('중복') && iss.includes('미등록'), '점검: ' + iss.join(','));
+ok(r.data.unlinked.length === 1 && r.data.unlinked[0].name === '2026_목차.pdf', '번호·단서 없는 2026_목차.pdf는 연결 필요');
 const row17 = r.data.rows.find(x => x.id === '17');
 ok(row17.hasFile && row17.stage === '검토 중', '17번 PDF 연결, 검토 중');
 ok(r.data.rows.find(x => x.id === '청05').hasFile && r.data.rows.find(x => x.id === '권두2').hasFile && r.data.rows.find(x => x.id === '기획1').hasFile, '청05·권두2·기획1 연결');
@@ -59,7 +68,7 @@ let first = G({ action: 'pdf', k: T17, ed: 'E1', id: '17', part: 0 }).data;
 let bufs = [Buffer.from(first.data, 'base64')];
 for (let i = 1; i < first.parts; i++) bufs.push(Buffer.from(G({ action: 'pdf', k: T17, ed: 'E1', id: '17', part: i }).data.data, 'base64'));
 const got = Buffer.concat(bufs);
-const newest = fs.readdirSync(process.argv[3]).filter(f => /^17_.*\.pdf$/.test(f)).map(f => path.join(process.argv[3], f)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+const newest = fs.readdirSync(E1).filter(f => /^17_.*\.pdf$/.test(f)).map(f => path.join(E1, f)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
 ok(first.parts > 1 && got.equals(fs.readFileSync(newest)), `${first.parts}조각을 이어 붙이면 원본과 같음`);
 
 console.log('6. 메모');
@@ -123,8 +132,78 @@ ok(P({ action: 'admin.addLink', k: A, kind: '집필자', name: '지도교사 박
 ok(!P({ action: 'admin.addLink', k: A, kind: '집필자', name: 'x', targets: '777' }).ok, '목차에 없는 번호 거부');
 
 console.log('10. 파일명 해석');
-const cases = { '17_홍길동.pdf': '17', '08_김교사.pdf': '8', '청5-광양.pdf': '청05', '청05 광양.pdf': '청05', '기획 1_인터뷰.pdf': '기획1', '00-기획2.pdf': '기획2', '권두2_발간사.pdf': '권두2', '2026_목차.pdf': '', '[최종] 21_이름.pdf': '21', '권두_발간사.pdf': '' };
+const cases = { '17_홍길동.pdf': '17', '08_김교사.pdf': '8', '청5-광양.pdf': '청05', '청05 광양.pdf': '청05', '기획 1_인터뷰.pdf': '기획1', '00-기획2.pdf': '기획2', '권두2_발간사.pdf': '권두2', '2026_목차.pdf': '', '[최종] 21_이름.pdf': '21', '권두_발간사.pdf': '',
+  '1차_수정본.pdf': '', '17번_홍길동.pdf': '17', '17.홍길동.pdf': '17', '17홍길동.pdf': '', '(최종) 21 이름.pdf': '21', '기획1.pdf': '기획1', '3월호.pdf': '' };
 Object.entries(cases).forEach(([f, want]) => ok(ctx.parseCode_(f) === want, `${f} → '${ctx.parseCode_(f)}'`));
+
+console.log('11. 번호 없는 PDF 자동 연결');
+const idx = ctx.matchIndex_(ctx.toc_());
+const gc = (t, isName) => ctx.guessCode_(t, idx, isName);
+ok(gc('홍길동_원고.pdf', true).code === '18', '파일명 집필자 이름 → 18');
+ok(gc('17홍길동.pdf', true).code === '' && gc('17홍길동.pdf', true).cands.join() === '18,17', '앞 숫자(17)와 이름(18)이 다르면 연결 안 함');
+ok(gc('18홍길동.pdf', true).code === '18', '앞 숫자와 이름이 같으면 연결');
+ok(gc('바다 위 별빛.pdf', true).code === '18', '파일명 제목 조각 → 18');
+ok(gc('홍길동_성춘향.pdf', true).code === '' && gc('홍길동_성춘향.pdf', true).cands.join() === '18,19', '두 사람이면 연결 안 하고 후보만');
+ok(gc('최종본(2).pdf', true).code === '', '단서 없으면 연결 안 함');
+ok(gc('전남광주교육 동행 창간호 | 숲속 작은 도서관에서 만난 친구들 다라중 성춘향 본문', false).code === '19', 'PDF 글 → 19');
+ok(gc('전남광주교육 동행 창간호 성춘향 본문', false).code === '', 'PDF 글에 이름 하나뿐이면 연결 안 함');
+r = P({ action: 'admin.edAdd', k: A, name: '시험 판', folder: 'FOLDER_E3_xxxxxxxx', deadline: '2026-12-30' });
+ok(r.ok && r.data.id === 'E3', '판 E3 생성');
+let names = fs.readdirSync(E3).sort();
+ok(names.includes('18_홍길동_원고.pdf') && names.includes('청06_가상동부교육지원청.pdf'), '파일명으로 찾은 2개는 이름 앞에 번호: ' + names.join(', '));
+r = G({ action: 'init', k: A });
+ok(r.data.ed === 'E3' && r.data.rows.find(x => x.id === '18').hasFile && r.data.rows.find(x => x.id === '청06').hasFile, '18·청06 연결');
+ok(r.data.issues.filter(i => i.kind === '자동 연결').length === 2, '점검에 자동 연결 2건');
+ok(r.data.unlinked.map(u => u.name).sort().join() === '1차_수정본.pdf,목차.pdf,스캔0001.pdf,최종본(2).pdf', '연결 필요 4개: ' + r.data.unlinked.map(u => u.name).join(','));
+const U = n => r.data.unlinked.find(u => u.name === n).file;
+const fFinal = U('최종본(2).pdf'), fScan = U('스캔0001.pdf'), fToc = U('목차.pdf');
+// 화면이 PDF를 조각으로 받아 읽기
+const pc = G({ action: 'admin.pdfFile', k: A, ed: 'E3', file: fFinal, part: 0 });
+ok(pc.ok && pc.data.parts > 1 && pc.data.chunk === 7000, 'admin.pdfFile 조각 받기');
+ok(!G({ action: 'admin.pdfFile', k: A, ed: 'E3', file: 'Fnotmine', part: 0 }).ok, '연결 필요 목록에 없는 파일은 거부');
+ok(!G({ action: 'admin.pdfFile', k: T17, ed: 'E3', file: fFinal, part: 0 }).ok, '관리자 아니면 거부');
+r = P({ action: 'admin.matchFile', k: A, ed: 'E3', file: fFinal, text: '전남광주교육 동행 창간호\n숲속 작은 도서관에서\n만난 친구들\n다라중 성춘향' });
+ok(r.ok && r.data.code === '19', 'PDF 글로 19 찾음: ' + JSON.stringify(r.data));
+r = P({ action: 'admin.matchFile', k: A, ed: 'E3', file: fScan, text: '' });
+ok(r.ok && r.data.code === '' && r.data.empty, '글자 없는 PDF는 못 찾음');
+r = G({ action: 'init', k: A });
+ok(r.data.unlinked.find(u => u.file === fScan).tried && !r.data.unlinked.some(u => u.file === fFinal), '읽어 본 파일은 다시 읽지 않게 표시');
+r = P({ action: 'admin.linkFile', k: A, ed: 'E3', file: fScan, code: '20' });
+ok(r.ok && r.data.files === 4 && r.data.autoLinked === 3, '직접 골라 20번 연결: ' + JSON.stringify(r.data));
+ok(!P({ action: 'admin.linkFile', k: A, ed: 'E3', file: fToc, code: '777' }).ok, '목차에 없는 번호는 거부');
+r = P({ action: 'admin.linkFile', k: A, ed: 'E3', file: fToc, code: '' });
+ok(r.ok && r.data.unlinked === 1, '목차.pdf는 원고 아님으로 빼기');
+names = fs.readdirSync(E3).sort();
+ok(names.includes('19_최종본(2).pdf') && names.includes('20_스캔0001.pdf') && names.includes('목차.pdf'), '이름 바뀜: ' + names.join(', '));
+r = G({ action: 'init', k: A });
+ok(['18', '19', '20', '청06'].every(id => r.data.rows.find(x => x.id === id).hasFile), '18·19·20·청06 모두 연결');
+ok(r.data.linked.length === 5 && r.data.linked.find(l => l.file === fToc).code === '', '연결 기록 5건(원고 아님 1건 포함)');
+ok(r.data.issues.filter(i => i.kind === '직접 연결').length === 1 && r.data.issues.filter(i => i.kind === '자동 연결').length === 3, '점검: 자동 3, 직접 1');
+// 잘못 연결된 것을 바로잡기: 20 → 22
+r = P({ action: 'admin.linkFile', k: A, ed: 'E3', file: fScan, code: '22' });
+ok(r.ok && fs.existsSync(path.join(E3, '22_스캔0001.pdf')), '20번을 22번으로 바로잡으면 이름 앞 번호도 바뀜');
+r = G({ action: 'init', k: A });
+ok(!r.data.rows.find(x => x.id === '20').hasFile && r.data.rows.find(x => x.id === '22').hasFile, '22번에 연결, 20번은 미등록');
+// 사람이 드라이브에서 번호를 직접 고치면 그 번호를 따름
+fs.renameSync(path.join(E3, '18_홍길동_원고.pdf'), path.join(E3, '30_홍길동_원고.pdf'));
+P({ action: 'admin.sync', k: A, ed: 'E3' });
+r = G({ action: 'init', k: A });
+ok(!r.data.rows.find(x => x.id === '18').hasFile && r.data.rows.find(x => x.id === '30').hasFile && r.data.linked.length === 4, '드라이브에서 30으로 고치면 30번에 연결');
+// 이름을 못 바꾸는 파일(권한)도 연결은 유지
+fs.copyFileSync(anyPdf, path.join(E3, '임꺽정.pdf'));
+process.env.NO_RENAME = '1';
+P({ action: 'admin.sync', k: A, ed: 'E3' });
+P({ action: 'admin.sync', k: A, ed: 'E3' });
+delete process.env.NO_RENAME;
+r = G({ action: 'init', k: A });
+ok(fs.existsSync(path.join(E3, '임꺽정.pdf')) && r.data.rows.find(x => x.id === '21').hasFile, '이름을 못 바꿔도 21번 연결 유지');
+ok(r.data.issues.some(i => i.kind === '자동 연결' && i.id === '21' && i.text.includes('붙이지는 못했습니다')), '점검에 이름 못 바꾼 사실 표시');
+// 큰 값 나눠 저장
+const big = { s: '가'.repeat(9000) + '😀' + 'x'.repeat(3000) };
+ctx.bigSet_('T', big); ok(JSON.stringify(ctx.bigGet_('T')) === JSON.stringify(big), '큰 기록 나눠 저장·읽기');
+ctx.bigSet_('T', { s: 'a' }); ok(ctx.bigGet_('T').s === 'a' && ctx.PropertiesService.getScriptProperties().getProperty('T#3') === null, '줄어들면 남은 칸 지움');
+
+fs.rmSync(TMP, { recursive: true, force: true });
 
 console.log(fails ? `\n실패 ${fails}건` : '\n모두 통과');
 process.exit(fails ? 1 : 0);

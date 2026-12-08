@@ -15,7 +15,7 @@ const STATES = ['접수', '반영', '미반영', '보류'];
 const OWNERS = ['업체', '집필자', '편집위원회'];
 const STATE_TAG = { '접수': 'tag', '반영': 'tag ok', '미반영': 'tag gray', '보류': 'tag warn' };
 
-const S = { me: null, rows: [], editions: [], ed: '', current: '', title: '', contact: '', issues: [], lastSync: '', dirty: false, autoOpened: false };
+const S = { me: null, rows: [], editions: [], ed: '', current: '', title: '', contact: '', issues: [], unlinked: [], linked: [], lastSync: '', dirty: false, autoOpened: false };
 const DEVICE = (() => {
   let d = localStorage.getItem('dh_device');
   if (!d) {
@@ -133,7 +133,7 @@ async function start() {
 
 async function loadInit(ed) {
   const d = await get('init', ed ? { ed } : (S.ed ? { ed: S.ed } : {}));
-  Object.assign(S, { me: d.me, rows: d.rows, editions: d.editions, ed: d.ed, current: d.current, title: d.title, contact: d.contact, issues: d.issues || [], lastSync: d.lastSync || '' });
+  Object.assign(S, { me: d.me, rows: d.rows, editions: d.editions, ed: d.ed, current: d.current, title: d.title, contact: d.contact, issues: d.issues || [], unlinked: d.unlinked || [], linked: d.linked || [], lastSync: d.lastSync || '' });
   S.dirty = false;
   renderTop();
 }
@@ -927,10 +927,11 @@ function viewDashboard() {
   };
   const tile = (label, n, key, color) => el('div', { class: 'stat', style: color ? `border-left:4px solid ${color}` : '', onclick: () => { filter = filter === key ? '' : key; drawTable(); } }, el('b', null, n), el('span', null, label));
   const parts = [...new Set(rows.map(r => r.part))];
+  const probs = S.issues.filter(i => !['자동 연결', '직접 연결', '연결 필요'].includes(i.kind));
   const syncBtn = el('button', { class: 'btn small' }, '지금 폴더 확인');
   syncBtn.addEventListener('click', () => busy(syncBtn, async () => {
     const r = await post('admin.sync', { ed: S.ed });
-    toast(`PDF ${r.files}개 연결, 점검 ${r.issues}건`);
+    toast(syncMsg(r));
     await loadInit(); viewDashboard();
   }).catch(() => { }));
   const ed = edById(S.ed);
@@ -951,15 +952,165 @@ function viewDashboard() {
       stale.length ? el('div', null, `⚠ 3일 이상 활동 없는 원고 ${stale.length}편 `, el('button', { class: 'linkbtn', onclick: () => { filter = '정체'; drawTable(); } }, '보기')) : null,
       unopened.length ? el('div', null, `⚠ 집필자 링크를 아직 열어 보지 않은 원고 ${unopened.length}편 `, el('button', { class: 'linkbtn', onclick: () => { filter = '미열람'; drawTable(); } }, '보기')) : null,
       noLink.length ? el('div', null, `⚠ 집필자 링크가 없는 원고 ${noLink.length}편 — 링크 관리에서 발급하세요.`) : null) : null,
+    unlinkedCard(),
     el('div', { class: 'card' },
       el('h2', null, 'PDF 폴더 점검'),
       el('div', { class: 'muted' }, `마지막 확인: ${S.lastSync || '아직 없음'} · 매시간 자동으로 확인하고, 화면을 열 때도 5분마다 다시 확인합니다. `, syncBtn),
-      S.issues.length ? el('div', { class: 'tblwrap', style: 'margin-top:8px;max-height:260px' }, el('table', { class: 'tbl' },
+      probs.length ? el('div', { class: 'tblwrap', style: 'margin-top:8px;max-height:260px' }, el('table', { class: 'tbl' },
         el('thead', null, el('tr', null, ['종류', '원고', '파일명', '내용'].map(h => el('th', null, h)))),
-        el('tbody', null, S.issues.map(i => el('tr', null, el('td', null, el('span', { class: i.kind === '미등록' ? 'tag gray' : 'tag bad' }, i.kind)), el('td', null, i.id || '—'), el('td', null, i.file || '—'), el('td', null, i.text))))))
-        : el('p', { class: 'muted' }, '점검에서 찾은 문제가 없습니다.')),
+        el('tbody', null, probs.map(i => el('tr', null, el('td', null, el('span', { class: i.kind === '미등록' ? 'tag gray' : 'tag bad' }, i.kind)), el('td', null, i.id || '—'), el('td', null, i.file || '—'), el('td', null, i.text))))))
+        : el('p', { class: 'muted' }, '점검에서 찾은 문제가 없습니다.'),
+      linkedBox()),
     el('div', { class: 'card' }, el('h2', null, '원고별 현황'), el('div', { class: 'muted', style: 'margin-bottom:8px' }, '위 숫자 상자를 누르면 그 단계만 모아 봅니다. 줄을 누르면 원고가 열립니다.'), tableBox)));
   drawTable();
+  autoMatch();
+}
+
+function syncMsg(r) {
+  return `PDF ${r.files}개 연결, 점검 ${r.issues}건` + (r.autoLinked ? ` · 자동 연결 ${r.autoLinked}개` : '') + (r.unlinked ? ` · 번호 못 찾은 PDF ${r.unlinked}개` : '');
+}
+
+// ───────────── 관리자: 번호 없는 PDF 연결 ─────────────
+// 파일명이 번호로 시작하지 않는 PDF는 서버가 파일명(집필자·소속·제목)으로 먼저 찾고,
+// 못 찾은 것은 이 화면이 PDF 첫 쪽 글을 읽어 서버에 보내 다시 찾습니다. 그래도 못 찾으면 관리자가 고릅니다.
+
+const AM = { running: false, line: '', failed: new Set() };
+
+function codeOptions(cands, sel) {
+  const label = r => `${r.id} · ${short(r.title, 22)} · ${short(r.author, 10)}`;
+  const c = (cands || []).map(rowById).filter(Boolean);
+  return [opt('', '— 원고 고르기 —', sel),
+    c.length ? el('optgroup', { label: '찾은 후보' }, c.map(r => opt(r.id, label(r), sel))) : null,
+    el('optgroup', { label: '전체 원고' }, S.rows.map(r => opt(r.id, label(r), c.some(x => x.id === sel) ? null : sel))),
+    el('optgroup', { label: '그 밖' }, opt('__none', '원고가 아님 (점검에서 빼기)', sel))];
+}
+
+function linkControls(item, isLinked) {
+  const ed = edById(S.ed);
+  if (!ed || ed.state !== '진행 중') return el('span', { class: 'muted' }, '끝난 판');
+  const sel = el('select', { 'aria-label': '연결할 원고' }, codeOptions(item.cands, isLinked ? (item.code || '__none') : ((item.cands || [])[0] || '')));
+  const btn = el('button', { class: 'btn small' }, isLinked ? '바꾸기' : '연결');
+  btn.addEventListener('click', () => busy(btn, async () => {
+    if (!sel.value) throw new ApiError('연결할 원고를 골라 주세요.');
+    const code = sel.value === '__none' ? '' : sel.value;
+    if (isLinked && code === (item.code || '')) throw new ApiError('지금 연결과 같습니다.');
+    await post('admin.linkFile', { ed: S.ed, file: item.file, code });
+    toast(code ? `${code}번에 연결하고 파일 이름 앞에 번호를 붙였습니다.` : '원고가 아닌 파일로 정해 점검에서 뺐습니다.');
+    await loadInit(); viewDashboard();
+  }).catch(() => { }));
+  return el('div', { class: 'linkpick' }, sel, btn);
+}
+
+function driveLink(item) {
+  return el('a', { href: 'https://drive.google.com/file/d/' + encodeURIComponent(item.file) + '/view', target: '_blank', rel: 'noopener', title: '드라이브에서 열어 보기' }, item.name);
+}
+
+function unlinkedCard() {
+  const ul = S.unlinked || [];
+  if (!ul.length) return null;
+  const waiting = ul.filter(u => !u.tried && !AM.failed.has(u.file)).length;
+  return el('div', { class: 'card warnbox', style: 'margin-top:0' },
+    el('h2', null, `번호를 찾지 못한 PDF ${ul.length}개`),
+    el('div', null, '파일 이름이 원고 번호로 시작하지 않고, 이름만으로는 어느 원고인지 확실하지 않은 PDF입니다. ',
+      waiting ? '이 화면이 PDF 첫 쪽을 읽어 제목·집필자로 찾는 중입니다. 찾으면 파일 이름 앞에 번호를 붙여 바로 연결합니다.' : '아래에서 원고를 골라 [연결]을 눌러 주세요. 파일 이름 앞에 번호가 자동으로 붙습니다.'),
+    el('div', { id: 'amline', class: 'muted', style: 'margin:6px 0' }, AM.running ? AM.line : ''),
+    el('div', { class: 'tblwrap', style: 'max-height:320px' }, el('table', { class: 'tbl' },
+      el('thead', null, el('tr', null, ['파일', '자동 찾기', '연결할 원고'].map(h => el('th', null, h)))),
+      el('tbody', null, ul.map(u => el('tr', null,
+        el('td', null, driveLink(u), el('div', { class: 'muted' }, `${u.mb}MB`)),
+        el('td', { class: 'nowrap' }, u.tried ? el('span', { class: 'tag gray' }, (u.cands || []).length ? '후보만 찾음' : '못 찾음') : AM.failed.has(u.file) ? el('span', { class: 'tag bad' }, '읽기 실패') : el('span', { class: 'tag' }, '읽는 중')),
+        el('td', null, linkControls(u, false))))))));
+}
+
+function linkedBox() {
+  const ln = S.linked || [];
+  if (!ln.length) return null;
+  const how = l => l.by === '직접' ? '직접 고름' : l.by === '내용' ? 'PDF 내용' : '파일명';
+  return el('details', { class: 'prevbox' },
+    el('summary', null, `자동·직접 연결한 PDF ${ln.length}개 — 잘못 연결됐으면 여기서 바꿉니다`),
+    el('div', { class: 'tblwrap', style: 'margin-top:8px;max-height:320px' }, el('table', { class: 'tbl' },
+      el('thead', null, el('tr', null, ['지금 파일 이름', '원래 이름', '찾은 방법', '연결 원고'].map(h => el('th', null, h)))),
+      el('tbody', null, ln.map(l => el('tr', null,
+        el('td', null, driveLink(l)), el('td', { class: 'muted' }, l.from),
+        el('td', null, el('span', { class: l.by === '직접' ? 'tag' : 'tag ok' }, how(l)), el('div', { class: 'muted' }, l.by === '직접' ? '' : l.why)),
+        el('td', null, linkControls(l, true))))))));
+}
+
+/** 번호 없는 PDF를 엽니다. 큰 파일도 읽는 쪽에 필요한 조각만 받습니다. */
+async function openUnlinkedPdf(fileId) {
+  const lib = await loadPdfjs();
+  const ed = S.ed;
+  const first = await get('admin.pdfFile', { ed, file: fileId, part: 0 });
+  const CH = first.chunk;
+  const parts = new Map([[0, Promise.resolve(b64ToBytes(first.data))]]);
+  const part = i => {
+    if (!parts.has(i)) parts.set(i, get('admin.pdfFile', { ed, file: fileId, part: i }).then(d => b64ToBytes(d.data)));
+    return parts.get(i);
+  };
+  const opts = { cMapUrl: PDFJS + 'cmaps/', cMapPacked: true, standardFontDataUrl: PDFJS + 'standard_fonts/' };
+  if (first.parts === 1) return lib.getDocument({ data: (await part(0)).slice(), ...opts });
+  const tr = new lib.PDFDataRangeTransport(first.size, (await part(0)).slice());
+  tr.requestDataRange = (begin, end) => {
+    (async () => {
+      const out = new Uint8Array(end - begin);
+      for (let i = Math.floor(begin / CH); i * CH < end; i++) {
+        const c = await part(i);
+        const a = Math.max(begin, i * CH), b = Math.min(end, i * CH + c.length);
+        out.set(c.subarray(a - i * CH, b - i * CH), a - begin);
+      }
+      tr.onDataRange(begin, out);
+    })().catch(e => console.warn('PDF 조각 받기 실패', e));
+  };
+  return lib.getDocument({ range: tr, disableAutoFetch: true, disableStream: true, rangeChunkSize: 65536, ...opts });
+}
+
+function withTimeout(promise, ms) {
+  let t;
+  return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('시간 초과')), ms); })]).finally(() => clearTimeout(t));
+}
+
+/** 한 쪽씩 읽어 서버에 보내고, 원고를 찾으면 멈춥니다(최대 3쪽). 찾은 번호를 돌려줍니다. */
+async function matchByContent(ed, u) {
+  const task = await openUnlinkedPdf(u.file);
+  try {
+    const pdf = await withTimeout(task.promise, 120000);
+    const last = Math.min(3, pdf.numPages);
+    let text = '';
+    for (let p = 1; p <= last; p++) {
+      const tc = await withTimeout(pdf.getPage(p).then(pg => pg.getTextContent()), 120000);
+      text += tc.items.map(i => i.str).join(' ') + '\n';
+      if (p < last && text.replace(/\s/g, '').length < 20) continue; // 거의 빈 쪽(표지 사진 등)이면 다음 쪽까지 읽고 묻습니다.
+      const r = await post('admin.matchFile', { ed, file: u.file, text: text.slice(0, 6000) });
+      if (r.code || r.gone) return r.code || '';
+    }
+    return '';
+  } finally {
+    task.destroy();
+  }
+}
+
+async function autoMatch() {
+  if (AM.running || !S.me || S.me.role !== '관리자') return;
+  const ed = edById(S.ed);
+  if (!ed || ed.state !== '진행 중') return;
+  const todo = (S.unlinked || []).filter(u => !u.tried && !AM.failed.has(u.file));
+  if (!todo.length) return;
+  AM.running = true;
+  const show = t => { AM.line = t; const n = document.getElementById('amline'); if (n) n.textContent = t; };
+  let linked = 0;
+  try {
+    for (let i = 0; i < todo.length; i++) {
+      const u = todo[i];
+      show(`PDF 첫 쪽을 읽는 중… (${i + 1}/${todo.length}) ${u.name}`);
+      try { if (await matchByContent(ed.id, u)) linked++; } catch (e) { console.warn(e); AM.failed.add(u.file); }
+    }
+    if (linked) await post('admin.sync', { ed: ed.id });
+  } finally {
+    AM.running = false; show('');
+  }
+  try { await loadInit(); } catch (e) { return; }
+  if (parseHash().parts.join('/') === 'admin') viewDashboard();
+  if (linked) toast(`PDF 내용으로 ${linked}개를 찾아 연결했습니다.`);
 }
 
 // ───────────── 관리자: 메모 관리 ─────────────
@@ -1141,7 +1292,7 @@ function viewEditions() {
         el('div', null, el('label', { class: 'f' }, 'PDF 폴더 링크 (선생님 드라이브)'), fFolder),
         el('div', null, el('label', { class: 'f' }, '검토 마감일'), fDeadline)),
       el('label', { style: 'display:flex;gap:6px;align-items:center;margin-top:10px' }, fCarry, '지금 판의 미처리 메모(접수·보류)를 새 판으로 이월'),
-      el('div', { class: 'muted', style: 'margin:6px 0 10px' }, 'PDF 파일명은 원고 번호로 시작해야 합니다. 예) 17_홍길동.pdf · 청05_광양.pdf · 기획1_인터뷰.pdf · 권두2_발간사.pdf'),
+      el('div', { class: 'muted', style: 'margin:6px 0 10px' }, 'PDF는 이름을 바꾸지 않고 올려도 됩니다. 이름이 원고 번호로 시작하면(예: 17_홍길동.pdf · 청05_광양.pdf · 기획1_인터뷰.pdf) 바로 연결하고, 아니면 파일 이름·PDF 첫 쪽으로 원고를 찾아 이름 앞에 번호를 붙입니다.'),
       create)));
 }
 
@@ -1159,7 +1310,7 @@ function edRow(e) {
   const sync = el('button', { class: 'btn small' }, '폴더 확인');
   sync.addEventListener('click', () => busy(sync, async () => {
     const r = await post('admin.sync', { ed: e.id });
-    toast(`PDF ${r.files}개 연결, 점검 ${r.issues}건`);
+    toast(syncMsg(r));
     S.dirty = true;
   }).catch(() => { }));
   return el('tr', null, el('td', { class: 'num' }, e.id), el('td', null, name), el('td', { style: 'min-width:220px' }, folder, e.folder ? el('a', { href: e.folder, target: '_blank', rel: 'noopener', class: 'muted' }, '폴더 열기') : null),

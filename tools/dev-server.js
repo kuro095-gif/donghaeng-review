@@ -45,16 +45,24 @@ const ss = {
 };
 
 // ── 드라이브 흉내 ──
-const fileIndex = {}; // id → 경로
-const fid = p => 'F' + crypto.createHash('md5').update(p).digest('hex').slice(0, 20);
-function fileObj(p) {
-  const st = fs.statSync(p);
-  const id = fid(p); fileIndex[id] = p;
-  const ext = path.extname(p).toLowerCase();
+const fileIndex = {}; // id → 지금 경로
+const idByPath = {};  // 경로 → id (이름을 바꿔도 id는 그대로)
+const fid = p => idByPath[p] || (idByPath[p] = 'F' + crypto.createHash('md5').update(p).digest('hex').slice(0, 20));
+function fileObj(p0) {
+  const id = fid(p0); fileIndex[id] = p0;
+  const cur = () => fileIndex[id];
+  const ext = () => path.extname(cur()).toLowerCase();
   return {
-    getId: () => id, getName: () => path.basename(p), getSize: () => st.size, getLastUpdated: () => st.mtime,
-    getMimeType: () => ext === '.pdf' ? 'application/pdf' : ext === '.hwpx' ? 'application/hwp+zip' : 'application/octet-stream',
-    getBlob: () => ({ getBytes: () => Array.from(fs.readFileSync(p)) })
+    getId: () => id, getName: () => path.basename(cur()), getSize: () => fs.statSync(cur()).size, getLastUpdated: () => fs.statSync(cur()).mtime,
+    getMimeType: () => ext() === '.pdf' ? 'application/pdf' : ext() === '.hwpx' ? 'application/hwp+zip' : 'application/octet-stream',
+    getBlob: () => ({ getBytes: () => Array.from(fs.readFileSync(cur())) }),
+    setName: n => {
+      if (process.env.NO_RENAME) throw new Error('권한 없음');
+      const np = path.join(path.dirname(cur()), n);
+      const t = fs.statSync(cur()).mtime;
+      fs.renameSync(cur(), np); fs.utimesSync(np, t, t);
+      delete idByPath[cur()]; idByPath[np] = id; fileIndex[id] = np;
+    }
   };
 }
 const DriveApp = {
@@ -78,7 +86,11 @@ const fmt = (d, tz, f) => {
 const ctx = {
   console, Date, JSON, Math, Number, String, Array, Object, isFinite, parseInt, isNaN, Error, encodeURIComponent,
   SpreadsheetApp: { getActiveSpreadsheet: () => ss, getUi: () => ({ alert: (...a) => console.log('[alert]', ...a), ButtonSet: { OK: 1 }, createMenu: () => { const m = { addItem: () => m, addSeparator: () => m, addToUi: () => m }; return m; } }) },
-  PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] || null, setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; } }) },
+  PropertiesService: { getScriptProperties: () => ({
+    getProperty: k => props[k] || null, setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; },
+    getProperties: () => Object.assign({}, props),
+    setProperties: o => { Object.entries(o).forEach(([k, v]) => { if (Buffer.byteLength(String(v)) > 9216) throw new Error('속성 값이 9KB를 넘습니다: ' + k); props[k] = String(v); }); }
+  }) },
   LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
   Utilities: { formatDate: fmt, getUuid: () => crypto.randomUUID(), base64Encode: b => Buffer.from(b).toString('base64') },
   ContentService: { createTextOutput: s => ({ s, setMimeType() { return this; } }), MimeType: { JSON: 'json' } },

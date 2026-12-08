@@ -191,6 +191,8 @@ table.tbl tr.click:hover td { background: #fbfaf6; }
 table.tbl td.num { white-space: nowrap; font-weight: 700; color: var(--brand); }
 table.tbl select, table.tbl input { padding: 3px 6px; font-size: 13px; width: 100%; min-width: 80px; }
 .tblwrap { overflow: auto; border: 1px solid var(--line); border-radius: 10px; max-height: 70vh; }
+.linkpick { display: flex; gap: 6px; align-items: center; min-width: 260px; }
+.linkpick select { flex: 1; }
 .linkcell { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; color: var(--sub); }
 .formgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 12px; }
 .empty { text-align: center; color: var(--sub); padding: 30px 10px; }
