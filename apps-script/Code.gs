@@ -738,7 +738,8 @@ function lastSync_(edId) {
  */
 function parseCode_(name) {
   let s = String(name || '').replace(/\.[A-Za-z0-9]+$/, '').trim();
-  s = s.replace(/^[\[(][^\])]*[\])]\s*/, '').replace(/^0+[-_\s]+(?=기획|권두|권말|청)/, '');
+  // 앞의 [최종]·(수정) 같은 꼬리표와, 001_처럼 세 자리 이상 순번(목차 순번)은 떼고 읽습니다.
+  s = s.replace(/^[\[(][^\])]*[\])]\s*/, '').replace(/^\d{3,}[-_\s]+/, '').replace(/^0+[-_\s]+(?=기획|권두|권말|청)/, '');
   const END = '(?=$|번|[\\s_\\-.,·()\\[\\]~])';
   let m;
   if ((m = s.match(new RegExp('^청\\s*[-_]?\\s*0*(\\d{1,2})' + END)))) return '청' + ('0' + m[1]).slice(-2);
@@ -752,7 +753,7 @@ function renameWithCode_(f, name, code) {
   const ext = (String(name).match(/\.[A-Za-z0-9]+$/) || [''])[0];
   let base = String(name).slice(0, String(name).length - ext.length).trim();
   if (parseCode_(base)) {
-    base = base.replace(/^([\[(][^\])]*[\])]\s*)?(0+[-_\s]+)?(청|기획|권두|권말)?\s*[-_]?\s*0*\d{1,2}\s*번?[\s_\-.,·~]*/, (m0, br) => br || '');
+    base = base.replace(/^([\[(][^\])]*[\])]\s*)?(\d{3,}[-_\s]+|0+[-_\s]+)?(청|기획|권두|권말)?\s*[-_]?\s*0*\d{1,2}\s*번?[\s_\-.,·~]*/, (m0, br) => br || '');
   }
   const nn = code + '_' + (base || '원고') + (ext || '.pdf');
   if (nn === name) return nn;
