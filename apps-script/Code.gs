@@ -633,6 +633,7 @@ function sync_(ed) {
   const links = {};
   const unlinked = [];
   let idx = null;
+  const other = {}, otherNames = [];
 
   let folder = null;
   if (!ed.folder) {
@@ -650,8 +651,9 @@ function sync_(ed) {
       const mime = f.getMimeType();
       if (mime === 'application/vnd.google-apps.shortcut') continue;
       if (mime !== 'application/pdf') {
-        const ext = (name.match(/\.([A-Za-z0-9]+)$/) || [, '알 수 없음'])[1];
-        issues.push(['형식', '', name, 'PDF가 아닌 파일입니다(' + ext + '). 한글에서 PDF로 저장해 올려 주세요.']);
+        const ext = ((name.match(/\.([A-Za-z0-9]+)$/) || [, '기타'])[1]).toLowerCase();
+        other[ext] = (other[ext] || 0) + 1;
+        if (other[ext] <= 3) otherNames.push(name);
         continue;
       }
       const fid = f.getId();
@@ -688,11 +690,22 @@ function sync_(ed) {
       if (mb > limit) issues.push(['용량', code, name, mb + 'MB — ' + limit + 'MB를 넘어 열리는 데 오래 걸릴 수 있습니다. 화면용(저용량)으로 다시 저장해 주세요.']);
       const rec = { id: fid, name: name, mb: mb, updated: updated };
       if (found[code]) {
-        issues.push(['중복', code, name, '같은 번호의 PDF가 여러 개입니다. 가장 최근에 바뀐 파일을 씁니다.']);
-        if (rec.updated > found[code].updated) found[code] = rec;
+        // 인포그래픽·첨부·사진설명 같은 딸린 파일보다 본문 PDF를 먼저, 그다음 최근 파일을 씁니다.
+        const side = n => /인포그래픽|첨부|사진설명|사진/.test(n) ? 1 : 0;
+        const a = found[code];
+        const win = side(rec.name) !== side(a.name) ? (side(rec.name) < side(a.name) ? rec : a) : (rec.updated > a.updated ? rec : a);
+        const lose = win === rec ? a : rec;
+        issues.push(['중복', code, lose.name, '같은 번호의 PDF가 여러 개입니다. 「' + win.name + '」을(를) 쓰고 이 파일은 쓰지 않습니다. 한 원고는 PDF 하나로 합쳐 주세요.']);
+        found[code] = win;
       } else {
         found[code] = rec;
       }
+    }
+    const kinds = Object.keys(other);
+    if (kinds.length) {
+      const n = kinds.reduce((a, k) => a + other[k], 0);
+      issues.push(['형식', '', otherNames.join(', ') + (n > otherNames.length ? ' 등' : ''),
+        'PDF가 아닌 파일 ' + n + '개(' + kinds.map(k => k + ' ' + other[k]).join(', ') + ')는 읽지 않습니다. 사진·PPT는 원고 PDF 안에 넣어 주세요. 따로 두려면 폴더 안에 하위 폴더를 만들어 옮기면 점검에서 빠집니다.']);
     }
     const missing = toc.filter(r => !found[r.id]).map(r => r.id);
     if (missing.length) issues.push(['미등록', '', '', 'PDF 미등록 ' + missing.length + '편: ' + missing.join(', ')]);
@@ -739,7 +752,7 @@ function lastSync_(edId) {
 function parseCode_(name) {
   let s = String(name || '').replace(/\.[A-Za-z0-9]+$/, '').trim();
   // 앞의 [최종]·(수정) 같은 꼬리표와, 001_처럼 세 자리 이상 순번(목차 순번)은 떼고 읽습니다.
-  s = s.replace(/^[\[(][^\])]*[\])]\s*/, '').replace(/^\d{3,}[-_\s]+/, '').replace(/^0+[-_\s]+(?=기획|권두|권말|청)/, '');
+  s = s.replace(/^[\[(][^\])]*[\])]\s*/, '').replace(/^\d{3,}(-\d+)?[-_\s]+/, '').replace(/^0+[-_\s]+(?=기획|권두|권말|청)/, '');
   const END = '(?=$|번|[\\s_\\-.,·()\\[\\]~])';
   let m;
   if ((m = s.match(new RegExp('^청\\s*[-_]?\\s*0*(\\d{1,2})' + END)))) return '청' + ('0' + m[1]).slice(-2);
@@ -753,7 +766,7 @@ function renameWithCode_(f, name, code) {
   const ext = (String(name).match(/\.[A-Za-z0-9]+$/) || [''])[0];
   let base = String(name).slice(0, String(name).length - ext.length).trim();
   if (parseCode_(base)) {
-    base = base.replace(/^([\[(][^\])]*[\])]\s*)?(\d{3,}[-_\s]+|0+[-_\s]+)?(청|기획|권두|권말)?\s*[-_]?\s*0*\d{1,2}\s*번?[\s_\-.,·~]*/, (m0, br) => br || '');
+    base = base.replace(/^([\[(][^\])]*[\])]\s*)?(\d{3,}(-\d+)?[-_\s]+|0+[-_\s]+)?(청|기획|권두|권말)?\s*[-_]?\s*0*\d{1,2}\s*번?[\s_\-.,·~]*/, (m0, br) => br || '');
   }
   const nn = code + '_' + (base || '원고') + (ext || '.pdf');
   if (nn === name) return nn;
@@ -820,7 +833,7 @@ function matchIndex_(toc) {
 function guessCode_(raw, idx, isName) {
   let text = norm_(raw);
   const none = { code: '', why: '', cands: [] };
-  if (!isName) idx.boiler.forEach(b => { text = text.split(b).join('|'); });
+  idx.boiler.forEach(b => { text = text.split(b).join('|'); }); // 잡지 이름·코너 이름은 단서로 쓰지 않음
   if (text.replace(/\|/g, '').length < 2) return none;
   const hits = [];
   idx.keys.forEach(x => { if (text.indexOf(x.k) >= 0) hits.push(x); });

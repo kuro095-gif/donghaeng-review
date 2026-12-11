@@ -134,7 +134,7 @@ ok(!P({ action: 'admin.addLink', k: A, kind: '집필자', name: 'x', targets: '7
 console.log('10. 파일명 해석');
 const cases = { '17_홍길동.pdf': '17', '08_김교사.pdf': '8', '청5-광양.pdf': '청05', '청05 광양.pdf': '청05', '기획 1_인터뷰.pdf': '기획1', '00-기획2.pdf': '기획2', '권두2_발간사.pdf': '권두2', '2026_목차.pdf': '', '[최종] 21_이름.pdf': '21', '권두_발간사.pdf': '',
   '1차_수정본.pdf': '', '17번_홍길동.pdf': '17', '17.홍길동.pdf': '17', '17홍길동.pdf': '', '(최종) 21 이름.pdf': '21', '기획1.pdf': '기획1', '3월호.pdf': '',
-  '001_권두01_창간호소개_편집위원회.pdf': '권두1', '003_권두03_격려사.pdf': '권두3', '009_17_정책리포트.pdf': '17', '057_청01_목포.pdf': '청01', '012_기획1_인터뷰.pdf': '기획1' };
+  '001_권두01_창간호소개_편집위원회.pdf': '권두1', '003_권두03_격려사.pdf': '권두3', '009_17_정책리포트.pdf': '17', '057_청01_목포.pdf': '청01', '012_기획1_인터뷰.pdf': '기획1', '010-1_54_카메라.pdf': '54', '000_24개교육지원청_인포그래픽.pdf': '' };
 Object.entries(cases).forEach(([f, want]) => ok(ctx.parseCode_(f) === want, `${f} → '${ctx.parseCode_(f)}'`));
 
 console.log('11. 번호 없는 PDF 자동 연결');
@@ -146,6 +146,7 @@ ok(gc('18홍길동.pdf', true).code === '18', '앞 숫자와 이름이 같으면
 ok(gc('바다 위 별빛.pdf', true).code === '18', '파일명 제목 조각 → 18');
 ok(gc('홍길동_성춘향.pdf', true).code === '' && gc('홍길동_성춘향.pdf', true).cands.join() === '18,19', '두 사람이면 연결 안 하고 후보만');
 ok(gc('최종본(2).pdf', true).code === '', '단서 없으면 연결 안 함');
+ok(gc('2026_전남광주교육_동행_창간호_목차.pdf', true).code === '', '잡지 이름만 있는 목차 파일은 연결 안 함');
 ok(gc('전남광주교육 동행 창간호 | 숲속 작은 도서관에서 만난 친구들 다라중 성춘향 본문', false).code === '19', 'PDF 글 → 19');
 ok(gc('전남광주교육 동행 창간호 성춘향 본문', false).code === '', 'PDF 글에 이름 하나뿐이면 연결 안 함');
 r = P({ action: 'admin.edAdd', k: A, name: '시험 판', folder: 'FOLDER_E3_xxxxxxxx', deadline: '2026-12-30' });
@@ -199,6 +200,15 @@ delete process.env.NO_RENAME;
 r = G({ action: 'init', k: A });
 ok(fs.existsSync(path.join(E3, '임꺽정.pdf')) && r.data.rows.find(x => x.id === '21').hasFile, '이름을 못 바꿔도 21번 연결 유지');
 ok(r.data.issues.some(i => i.kind === '자동 연결' && i.id === '21' && i.text.includes('붙이지는 못했습니다')), '점검에 이름 못 바꾼 사실 표시');
+// 인포그래픽보다 본문 PDF, 사진·PPT는 한 줄로
+fs.copyFileSync(anyPdf, path.join(E3, '064_청09_본문.pdf'));
+fs.copyFileSync(anyPdf, path.join(E3, '064_청09_인포그래픽.pdf'));
+const later = new Date(Date.now() + 60000); fs.utimesSync(path.join(E3, '064_청09_인포그래픽.pdf'), later, later);
+['사진1.png', '사진2.jpg', '사진3.png', '사진4.png', '안내.pptx'].forEach(f => fs.writeFileSync(path.join(E3, f), 'x'));
+P({ action: 'admin.sync', k: A, ed: 'E3' });
+r = G({ action: 'init', k: A });
+ok(r.data.rows.find(x => x.id === '청09').hasFile && ss.getSheetByName('파일').data.some(row => row[1] === '청09' && row[3] === '064_청09_본문.pdf'), '인포그래픽이 더 새것이어도 본문 PDF를 씀');
+ok(r.data.issues.filter(i => i.kind === '형식').length === 1 && r.data.issues.find(i => i.kind === '형식').text.includes('5개'), 'PDF 아닌 파일 5개는 점검 한 줄');
 // 큰 값 나눠 저장
 const big = { s: '가'.repeat(9000) + '😀' + 'x'.repeat(3000) };
 ctx.bigSet_('T', big); ok(JSON.stringify(ctx.bigGet_('T')) === JSON.stringify(big), '큰 기록 나눠 저장·읽기');
